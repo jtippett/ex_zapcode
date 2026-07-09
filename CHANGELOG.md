@@ -6,6 +6,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `ExZapcode.Fetch` — a batteries-included, SSRF-safe `fetch` tool for guest
+  code, built on the optional `req` dependency. Required host allowlist
+  (wildcards supported, `:any` still blocks private/loopback addresses),
+  HTTPS-only by default, per-hop redirect revalidation, response-size cap,
+  method allowlist, and decoded-JSON response bodies. Policy refusals and
+  transport errors surface to the guest as `{ ok: false, error }` responses it
+  can react to.
+
 ## 0.1.1 - 2026-07-08
 
 ## 0.1.0

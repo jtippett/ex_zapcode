@@ -72,6 +72,33 @@ The suspend/resume design means the tool runs on a normal BEAM process, **not**
 inside the NIF — so it can safely do database and network I/O with no reentrancy
 concerns.
 
+### Batteries-included fetch
+
+The most common tool an agent wants is HTTP. `ExZapcode.Fetch` ships one,
+SSRF-safe by default — add the optional dep `{:req, "~> 0.5"}` and:
+
+```elixir
+{:ok, stars, _out} =
+  ExZapcode.Sandbox.run(
+    """
+    const r = await fetch("https://api.github.com/repos/TheUncharted/zapcode");
+    r.ok ? r.body.stargazers_count : null
+    """,
+    functions: %{"fetch" => ExZapcode.Fetch.handler(allow: ["api.github.com"])}
+  )
+```
+
+Guest code gets `r.status`, `r.ok`, `r.headers`, and `r.body` (JSON responses
+arrive already decoded). Both `fetch(url)` and
+`fetch({ url, method, headers, body, query })` call shapes work.
+
+The `:allow` host allowlist is **required**; requests anywhere else — including
+each hop of a redirect chain — come back as `{ ok: false, error: "host … is not
+allowed" }`, which the agent can read and adapt to. HTTPS-only, response-size
+caps, and a method allowlist are on by default; `allow: :any` exists for
+development but still refuses loopback/private/link-local addresses. See
+`ExZapcode.Fetch` for all options.
+
 ### Low-level interactive API
 
 `Sandbox.run/2` drives the loop for you. If you need manual control:

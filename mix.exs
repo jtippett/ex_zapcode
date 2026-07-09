@@ -30,6 +30,8 @@ defmodule ExZapcode.MixProject do
     [
       {:rustler, "~> 0.37", optional: true},
       {:rustler_precompiled, "~> 0.8"},
+      {:req, "~> 0.5", optional: true},
+      {:plug, "~> 1.16", only: :test},
       {:ex_doc, "~> 0.34", only: :dev, runtime: false}
     ]
   end
