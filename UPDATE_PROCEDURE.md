@@ -21,6 +21,12 @@ through pulling, assessing, and integrating changes.
 **Track tagged releases, not `master`.** Upstream uses release-please to cut
 `vX.Y.Z` tags; target the latest tag unless you explicitly need an unreleased fix.
 
+Upstream's contributor requirements (Conventional Commits, `make lint`/`make test`,
+sandbox invariants, bindings must be updated with public-API changes) are vendored
+in [docs/upstream/CONTRIBUTING.md](docs/upstream/CONTRIBUTING.md) and
+[docs/upstream/AGENTS.md](docs/upstream/AGENTS.md) — consult them when preparing
+fork patches or upstream PRs, and re-vendor them when re-pinning.
+
 ---
 
 ## Phase 1: Pull and Assess
