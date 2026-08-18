@@ -10,11 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 rustler = "0.37"
-# Our fork, with fixes for spread, switch break, and in-place array mutation.
-zapcode-core = { git = "https://github.com/jtippett/zapcode.git", rev = "5c65842" }
+# Our fork, with fixes for spread, switch break and in-place array mutation, and
+# the sandbox hardening that keeps untrusted guest code from crashing the node.
+zapcode-core = { git = "https://github.com/jtippett/zapcode.git", rev = "eaa546a" }
 indexmap = "2"
-
-# TEMPORARY (local development only — must be removed before commit): builds
-# against the hardening branch in the local zapcode working tree.
-[patch."https://github.com/jtippett/zapcode.git"]
-zapcode-core = { path = "/Users/james/Desktop/lib/zapcode/crates/zapcode-core" }

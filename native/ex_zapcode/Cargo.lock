@@ -760,6 +760,7 @@ checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 [[package]]
 name = "zapcode-core"
 version = "1.5.3"
+source = "git+https://github.com/jtippett/zapcode.git?rev=eaa546a#eaa546a61162591d2a85d140dd857a653e02b41a"
 dependencies = [
  "indexmap",
  "oxc_allocator",
