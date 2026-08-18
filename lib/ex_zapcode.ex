@@ -10,10 +10,54 @@ defmodule ExZapcode do
     * **Microsecond startup** — no Node/V8, just a bytecode VM
     * **Interactive execution** — guest code pauses at external function calls,
       hands control to Elixir, and resumes with the result
-    * **Resource limits** — cap wall-clock time, memory, stack depth, allocations
+    * **Resource limits** — cap wall-clock time, live memory, stack depth,
+      allocations; see [Limits](#module-limits) below
     * **Language-level sandbox** — no filesystem, network, env, `eval`, or
       `import`; the *only* way guest code reaches the host is through the
       external functions you register
+
+  ## Limits
+
+  ExZapcode is built to run code an AI agent wrote, so a run that misbehaves
+  must return an error rather than take the node with it. Guest code cannot
+  crash or wedge the BEAM: it runs on a dedicated native thread with a large
+  stack, and the interpreter bounds its own recursion, so every failure below
+  comes back as an `ExZapcode.Exception`.
+
+  Configurable per run via `:limits` (merged over `default_limits/0`):
+
+    * `:max_duration_secs` — wall-clock ceiling (default `5.0`)
+    * `:max_memory` — ceiling on **live** memory, in bytes (default 64 MiB).
+      Measured, not estimated: the VM periodically weighs everything it can
+      still reach, so a loop that builds and discards a large value repeatedly
+      runs fine, while one that accumulates fails. The measurement is periodic
+      rather than byte-exact: a run can overshoot by roughly a quarter of the
+      limit before the next audit catches it, and peak resident memory can
+      briefly reach a small multiple of the limit while an over-limit value is
+      built and rejected. Treat it as a ceiling with a margin rather than an
+      exact quota — caps below a few MB are approximate.
+    * `:max_stack_depth` — nested guest calls (default `512`)
+    * `:max_allocations` — a ceiling on *work*, not bytes: it counts values
+      pushed onto the operand stack, roughly one per evaluated subexpression
+      (default `50_000_000`). It is a backstop against a pathological run, not
+      the memory guard — `:max_memory` is that. The default is set high enough
+      that wall-clock time is what stops a runaway loop, so an ordinary run
+      that legitimately does millions of steps reports `:timeout` rather than a
+      misleading `:allocation_limit`.
+
+  Fixed caps, not configurable, because they exist to keep native recursion
+  bounded rather than to ration resources:
+
+    * data nesting — 64 levels (`:nesting_limit`)
+    * source nesting — 64 levels of brackets, type arguments (`Array<Array<…>>`),
+      prefix operators, chained conditionals, labels, or right-leaning
+      `=>` / `**` / `=` chains; long `a + b + c` and `a.b.c` chains are bounded
+      too (`:nesting_limit`)
+    * source length — 1 MiB (`:source_too_large`)
+    * nested native callbacks — 16 levels of `map`/`filter`/`reduce`/`sort`
+      or generator `.next()` inside one another (`:stack_overflow`). Ordinary
+      calls are governed by `:max_stack_depth`; only callbacks nested *within*
+      callbacks count here.
 
   ## Quick start
 
@@ -54,7 +98,7 @@ defmodule ExZapcode do
     max_duration_secs: 5.0,
     max_memory: 64 * 1024 * 1024,
     max_stack_depth: 512,
-    max_allocations: 1_000_000
+    max_allocations: 50_000_000
   }
 
   @type snapshot :: reference()
@@ -125,7 +169,13 @@ defmodule ExZapcode do
 
   > #### Trusted input only {: .warning}
   > Only `load_snapshot/1` binaries your application produced and stored in a
-  > trusted location. The bytes deserialize directly into native VM state.
+  > trusted location. The bytes deserialize directly into native VM state, and
+  > deserialization is recursive: a hand-crafted snapshot nesting deeper than
+  > roughly 40,000 levels (about 80 KB of adversarial bytes) overflows the
+  > native stack and aborts the whole node. Corrupt or truncated bytes are
+  > detected and returned as an error — this warning is about *crafted* input,
+  > which no amount of validation short of authenticating the bytes will catch.
+  > If snapshots cross a trust boundary, sign them.
   """
   @spec dump_snapshot(snapshot()) :: {:ok, binary()} | {:error, Exception.t()}
   def dump_snapshot(snapshot) do

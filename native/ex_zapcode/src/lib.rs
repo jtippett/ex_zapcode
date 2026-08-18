@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use indexmap::IndexMap;
 use rustler::types::tuple::make_tuple;
 use rustler::{Binary, Encoder, Env, NifResult, OwnedBinary, Resource, ResourceArc, Term};
+use zapcode_core::sandbox::MAX_VALUE_DEPTH;
 use zapcode_core::{ResourceLimits, Value, VmState, ZapcodeError, ZapcodeRun, ZapcodeSnapshot};
 
 mod atoms {
@@ -31,6 +32,8 @@ mod atoms {
         allocation_limit,
         snapshot_error,
         sandbox_violation,
+        nesting_limit,
+        source_too_large,
         snapshot_consumed,
     }
 }
@@ -72,7 +75,26 @@ impl Resource for SnapshotResource {}
 
 // ── Value <-> Term marshalling ───────────────────────────────────────────────
 
-fn encode_value<'a>(env: Env<'a>, v: &Value) -> NifResult<Term<'a>> {
+/// Nesting depth this NIF will marshal back *out* of the VM.
+///
+/// `encode_value` recurses on a BEAM scheduler thread, where a native stack
+/// overflow aborts the whole node rather than raising. The engine caps value
+/// nesting at `MAX_VALUE_DEPTH`, well below this, so a value deeper than this
+/// means the engine's own cap has regressed — a backstop, not a policy.
+const MAX_ENCODE_DEPTH: usize = 128;
+
+/// Marshalling failures are reported as ordinary zapcode errors so that every
+/// public surface returns the same `{:error, type, message}` shape.
+type MarshalResult<T> = std::result::Result<T, ZapcodeError>;
+
+fn encode_value<'a>(env: Env<'a>, v: &Value) -> MarshalResult<Term<'a>> {
+    encode_value_at(env, v, 0)
+}
+
+fn encode_value_at<'a>(env: Env<'a>, v: &Value, depth: usize) -> MarshalResult<Term<'a>> {
+    if depth > MAX_ENCODE_DEPTH {
+        return Err(ZapcodeError::NestingLimitExceeded(MAX_ENCODE_DEPTH));
+    }
     Ok(match v {
         Value::Undefined | Value::Null => rustler::types::atom::nil().encode(env),
         Value::Bool(b) => b.encode(env),
@@ -82,15 +104,15 @@ fn encode_value<'a>(env: Env<'a>, v: &Value) -> NifResult<Term<'a>> {
         Value::Array(arr) => {
             let items: Vec<Term> = arr
                 .iter()
-                .map(|x| encode_value(env, x))
-                .collect::<NifResult<_>>()?;
+                .map(|x| encode_value_at(env, x, depth + 1))
+                .collect::<MarshalResult<_>>()?;
             items.encode(env)
         }
         Value::Object(map) => {
             let mut m = rustler::types::map::map_new(env);
             for (k, val) in map {
                 let key = k.as_ref().encode(env);
-                let value = encode_value(env, val)?;
+                let value = encode_value_at(env, val, depth + 1)?;
                 m = m.map_put(key, value).unwrap();
             }
             m
@@ -100,7 +122,7 @@ fn encode_value<'a>(env: Env<'a>, v: &Value) -> NifResult<Term<'a>> {
             "<function>".encode(env)
         }
         // Transient internal spread marker — never a completed value in practice.
-        Value::Spread(inner) => encode_value(env, inner)?,
+        Value::Spread(inner) => encode_value_at(env, inner, depth + 1)?,
     })
 }
 
@@ -114,7 +136,17 @@ fn term_to_key(term: Term) -> Arc<str> {
     }
 }
 
-fn decode_value(term: Term) -> NifResult<Value> {
+fn decode_value(term: Term) -> MarshalResult<Value> {
+    decode_value_at(term, 0)
+}
+
+/// Inputs and external-function results are capped at the same depth the engine
+/// will accept, so an over-nested term is refused here with a clear error
+/// rather than decoded and then rejected on its first use.
+fn decode_value_at(term: Term, depth: usize) -> MarshalResult<Value> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(ZapcodeError::NestingLimitExceeded(MAX_VALUE_DEPTH));
+    }
     if term.is_atom() {
         let s = term.atom_to_string().unwrap_or_default();
         return Ok(match s.as_str() {
@@ -137,18 +169,21 @@ fn decode_value(term: Term) -> NifResult<Value> {
     if let Ok(list) = term.decode::<Vec<Term>>() {
         let arr = list
             .into_iter()
-            .map(decode_value)
-            .collect::<NifResult<Vec<_>>>()?;
+            .map(|t| decode_value_at(t, depth + 1))
+            .collect::<MarshalResult<Vec<_>>>()?;
         return Ok(Value::Array(arr));
     }
     if let Ok(iter) = term.decode::<rustler::types::map::MapIterator>() {
         let mut m: IndexMap<Arc<str>, Value> = IndexMap::new();
         for (k, val) in iter {
-            m.insert(term_to_key(k), decode_value(val)?);
+            m.insert(term_to_key(k), decode_value_at(val, depth + 1)?);
         }
         return Ok(Value::Object(m));
     }
-    Err(rustler::Error::BadArg)
+    Err(ZapcodeError::TypeError(format!(
+        "{:?} values cannot cross into the sandbox",
+        term.get_type()
+    )))
 }
 
 // ── Limits & errors ──────────────────────────────────────────────────────────
@@ -185,6 +220,8 @@ fn error_tag(e: &ZapcodeError) -> rustler::types::atom::Atom {
         ZapcodeError::AllocationLimitExceeded => atoms::allocation_limit(),
         ZapcodeError::SnapshotError(_) => atoms::snapshot_error(),
         ZapcodeError::SandboxViolation(_) => atoms::sandbox_violation(),
+        ZapcodeError::NestingLimitExceeded(_) => atoms::nesting_limit(),
+        ZapcodeError::SourceTooLarge(_) => atoms::source_too_large(),
     }
 }
 
@@ -201,7 +238,7 @@ fn encode_error<'a>(env: Env<'a>, e: &ZapcodeError) -> Term<'a> {
 
 // ── Progress encoding ────────────────────────────────────────────────────────
 
-fn encode_state<'a>(env: Env<'a>, state: VmState, stdout: &str) -> NifResult<Term<'a>> {
+fn encode_state<'a>(env: Env<'a>, state: VmState, stdout: &str) -> MarshalResult<Term<'a>> {
     let out = stdout.encode(env);
     match state {
         VmState::Complete(v) => {
@@ -217,7 +254,7 @@ fn encode_state<'a>(env: Env<'a>, state: VmState, stdout: &str) -> NifResult<Ter
             let args_t: Vec<Term> = args
                 .iter()
                 .map(|a| encode_value(env, a))
-                .collect::<NifResult<_>>()?;
+                .collect::<MarshalResult<_>>()?;
             let args_list = args_t.encode(env);
             let snap = ResourceArc::new(SnapshotResource::new(snapshot)).encode(env);
             Ok(make_tuple(
@@ -234,6 +271,124 @@ fn encode_state<'a>(env: Env<'a>, state: VmState, stdout: &str) -> NifResult<Ter
     }
 }
 
+// ── Guest execution thread ───────────────────────────────────────────────────
+
+/// Native stack given to the thread that parses, compiles and runs guest code.
+///
+/// Sized as defence-in-depth behind the lexical syntax guard: the guard caps
+/// source nesting at 64 levels for every construct known to recurse in the
+/// parser, but it is lexical and therefore inherently incomplete — the 2026-08
+/// review found six recursion constructs it missed, one of which (nested TS
+/// type arguments, ~7 source bytes per level, ~320 bytes of parser stack per
+/// level) turned the 1 MiB source cap into ~47 MB of parser recursion and
+/// overflowed the previous 32 MB stack. 128 MB covers that demonstrated worst
+/// ratio with ~2.6x margin. The reservation is virtual and committed lazily
+/// by the OS, so the cost per dirty scheduler is address space, not memory.
+const GUEST_STACK_BYTES: usize = 128 * 1024 * 1024;
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+// One long-lived worker per scheduler thread.
+//
+// Spawning a thread per call costs ~45 µs, which is most of the runtime of a
+// small script, so the worker is created once per scheduler thread and parked
+// on its channel between calls. There is at most one per dirty scheduler, and
+// each is dropped when its scheduler thread exits.
+thread_local! {
+    static WORKER: std::cell::RefCell<Option<std::sync::mpsc::Sender<Job>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn spawn_worker() -> std::result::Result<std::sync::mpsc::Sender<Job>, String> {
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    std::thread::Builder::new()
+        .stack_size(GUEST_STACK_BYTES)
+        .name("ex_zapcode_guest".to_string())
+        .spawn(move || {
+            // Ends when the owning scheduler thread drops the sender.
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        })
+        .map_err(|e| format!("could not start the guest execution thread: {e}"))?;
+    Ok(tx)
+}
+
+/// Run `job` on a thread with a large, known stack and wait for its result.
+///
+/// A BEAM dirty-CPU scheduler thread has a small stack — this one aborts at
+/// roughly 380 nested parentheses of guest source — and a native stack overflow
+/// is an uncatchable signal: it takes down the whole node, every process on it,
+/// not just the caller. `zapcode-core` bounds its own recursion, but the
+/// upstream parser's recursion is not ours to bound, so guest work runs where
+/// an overflow is out of reach rather than merely unlikely.
+///
+/// It also contains panics: one is caught on the worker, reported as an
+/// ordinary error, and leaves the worker fit to serve the next call.
+fn on_guest_stack<T, F>(job: F) -> std::result::Result<T, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    type Outcome<T> = std::result::Result<T, Box<dyn std::any::Any + Send>>;
+
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel::<Outcome<T>>(1);
+    let boxed: Job = Box::new(move || {
+        // The run is abandoned either way, so there is no state left for a
+        // panic mid-job to have corrupted.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        // A failed send just means the caller is gone; nothing to do.
+        let _ = result_tx.send(outcome);
+    });
+
+    WORKER.with(|cell| -> std::result::Result<(), String> {
+        let mut slot = cell.borrow_mut();
+        let worker = match slot.as_ref() {
+            Some(worker) => worker,
+            None => slot.insert(spawn_worker()?),
+        };
+        // A send error hands the job back and means the worker is gone — the
+        // scheduler thread outlived it. Start a fresh one and run it there.
+        if let Err(std::sync::mpsc::SendError(job)) = worker.send(boxed) {
+            let fresh = spawn_worker()?;
+            fresh
+                .send(job)
+                .map_err(|_| "the guest execution thread would not accept work".to_string())?;
+            *slot = Some(fresh);
+        }
+        Ok(())
+    })?;
+
+    match result_rx.recv() {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(payload)) => Err(format!(
+            "guest execution panicked: {}",
+            panic_detail(&payload)
+        )),
+        // The worker vanished without answering — it cannot report why.
+        Err(_) => Err("the guest execution thread stopped without returning".to_string()),
+    }
+}
+
+fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown cause".to_string())
+}
+
+fn internal_error<'a>(env: Env<'a>, message: String) -> Term<'a> {
+    make_tuple(
+        env,
+        &[
+            atoms::error().encode(env),
+            atoms::runtime_error().encode(env),
+            message.encode(env),
+        ],
+    )
+}
+
 // ── NIFs ─────────────────────────────────────────────────────────────────────
 
 #[rustler::nif(schedule = "DirtyCpu")]
@@ -247,19 +402,27 @@ fn start<'a>(
 ) -> NifResult<Term<'a>> {
     let rl = decode_limits(limits)?;
 
-    let runner = match ZapcodeRun::new(code, input_names, external_fns, rl) {
-        Ok(r) => r,
+    // Terms are bound to this scheduler's environment, so decoding happens
+    // here; only owned data crosses to the guest thread.
+    let input_vals: MarshalResult<Vec<(String, Value)>> = inputs
+        .into_iter()
+        .map(|(k, t)| Ok((k, decode_value(t)?)))
+        .collect();
+
+    let input_vals = match input_vals {
+        Ok(v) => v,
         Err(e) => return Ok(encode_error(env, &e)),
     };
 
-    let input_vals: Vec<(String, Value)> = inputs
-        .into_iter()
-        .map(|(k, t)| Ok((k, decode_value(t)?)))
-        .collect::<NifResult<_>>()?;
+    let outcome = on_guest_stack(move || {
+        ZapcodeRun::new(code, input_names, external_fns, rl).and_then(|r| r.run(input_vals))
+    });
 
-    match runner.run(input_vals) {
-        Ok(result) => encode_state(env, result.state, &result.stdout),
-        Err(e) => Ok(encode_error(env, &e)),
+    match outcome {
+        Ok(Ok(result)) => Ok(encode_state(env, result.state, &result.stdout)
+            .unwrap_or_else(|e| encode_error(env, &e))),
+        Ok(Err(e)) => Ok(encode_error(env, &e)),
+        Err(message) => Ok(internal_error(env, message)),
     }
 }
 
@@ -271,7 +434,10 @@ fn resume<'a>(
 ) -> NifResult<Term<'a>> {
     // Decode the (attacker-controlled) return value before consuming the
     // snapshot, so a malformed value leaves it intact for a retry.
-    let return_value = decode_value(value)?;
+    let return_value = match decode_value(value) {
+        Ok(v) => v,
+        Err(e) => return Ok(encode_error(env, &e)),
+    };
 
     let snap = match snapshot.take() {
         Some(s) => s,
@@ -287,11 +453,12 @@ fn resume<'a>(
         }
     };
 
-    match snap.resume(return_value) {
+    match on_guest_stack(move || snap.resume(return_value)) {
         // `resume` returns VmState only; stdout produced after resume is not
         // captured by zapcode-core v1.5.3 (a known fidelity gap vs Monty).
-        Ok(state) => encode_state(env, state, ""),
-        Err(e) => Ok(encode_error(env, &e)),
+        Ok(Ok(state)) => Ok(encode_state(env, state, "").unwrap_or_else(|e| encode_error(env, &e))),
+        Ok(Err(e)) => Ok(encode_error(env, &e)),
+        Err(message) => Ok(internal_error(env, message)),
     }
 }
 
@@ -331,9 +498,13 @@ fn dump_snapshot<'a>(env: Env<'a>, snapshot: ResourceArc<SnapshotResource>) -> N
 /// > location — attacker-controlled bytes can crash the VM.
 #[rustler::nif(schedule = "DirtyCpu")]
 fn load_snapshot<'a>(env: Env<'a>, binary: Binary<'a>) -> NifResult<Term<'a>> {
-    match ZapcodeSnapshot::load(binary.as_slice()) {
-        Ok(snap) => Ok(ResourceArc::new(SnapshotResource::new(snap)).encode(env)),
-        Err(e) => Ok(encode_error(env, &e)),
+    // Deserialization walks the value tree recursively, so it runs on the
+    // guest thread too — corrupt bytes must fail, not abort the node.
+    let bytes = binary.as_slice().to_vec();
+    match on_guest_stack(move || ZapcodeSnapshot::load(&bytes)) {
+        Ok(Ok(snap)) => Ok(ResourceArc::new(SnapshotResource::new(snap)).encode(env)),
+        Ok(Err(e)) => Ok(encode_error(env, &e)),
+        Err(message) => Ok(internal_error(env, message)),
     }
 }
 

@@ -14,7 +14,8 @@ code that calls back into your application.
 - **Microsecond startup** — a bytecode VM, no Node/V8 process
 - **Interactive execution** — guest code pauses at external function calls, hands
   control to Elixir, and resumes with the result
-- **Resource limits** — cap wall-clock time, memory, stack depth, and allocations
+- **Resource limits** — cap wall-clock time, live memory, stack depth, and
+  allocations; hostile code returns an error, it does not take the node down
 - **Language-level sandbox** — no filesystem, network, env, `eval`, `import`, or
   `require`; the *only* way guest code reaches the host is through the external
   functions you register
@@ -139,8 +140,12 @@ resumable after a dump. The snapshot is self-contained (it carries the compiled
 program), so `load_snapshot/1` needs nothing else.
 
 > #### Trusted input only {: .warning}
-> `load_snapshot/1` deserializes directly into native VM state. Only load bytes
-> your application produced and stored somewhere trusted.
+> `load_snapshot/1` deserializes directly into native VM state, recursively.
+> Corrupt or truncated bytes are detected and returned as an error, but a
+> *crafted* snapshot nesting deeper than roughly 40,000 levels (about 80 KB of
+> adversarial bytes) overflows the native stack and aborts the node. Only load
+> bytes your application produced and stored somewhere trusted; if snapshots
+> cross a trust boundary, sign them.
 
 ## Value mapping
 
@@ -162,8 +167,50 @@ same way in reverse. Elixir map keys become object keys as strings.
 Every public function reports failures as `{:error, %ExZapcode.Exception{type:, message:}}`,
 where `type` is one of `:parse_error`, `:compile_error`, `:runtime_error`,
 `:type_error`, `:reference_error`, `:unknown_external_function`, `:memory_limit`,
-`:timeout`, `:stack_overflow`, `:allocation_limit`, `:snapshot_error`, or
-`:sandbox_violation`.
+`:timeout`, `:stack_overflow`, `:allocation_limit`, `:nesting_limit`,
+`:source_too_large`, `:snapshot_error`, or `:sandbox_violation`.
+
+## Limits
+
+ExZapcode is built to run code an AI agent wrote, so a run that misbehaves has
+to return an error rather than take the node with it. Guest code cannot crash
+or wedge the BEAM: it runs on a dedicated native thread with a large stack, and
+the interpreter bounds its own recursion, so every limit below surfaces as an
+`ExZapcode.Exception`.
+
+Configurable per run through `:limits`:
+
+| Limit | Default | Error |
+|---|---|---|
+| `:max_duration_secs` | `5.0` | `:timeout` |
+| `:max_memory` | 64 MiB of **live** memory | `:memory_limit` |
+| `:max_stack_depth` | `512` nested calls | `:stack_overflow` |
+| `:max_allocations` | `50_000_000` steps | `:allocation_limit` |
+
+`:max_memory` is measured rather than estimated — the VM periodically weighs
+everything it can still reach — so a loop that builds and discards a large
+value repeatedly runs fine while one that accumulates fails. Peak resident
+memory can briefly reach a small multiple of the cap while an over-limit value
+is being built and rejected, so budget accordingly. Enforcement is periodic
+rather than byte-exact — a run can overshoot by about a quarter of the limit
+before the next audit catches it — so treat it as a ceiling with a margin, and
+expect caps below a few MB to be approximate.
+
+`:max_allocations` bounds *work*, not bytes: it counts values pushed onto the
+operand stack, roughly one per evaluated subexpression. It is a backstop
+against a pathological run, deliberately set high enough that wall-clock time
+is what stops a runaway loop — so a long-but-legitimate run reports `:timeout`
+rather than a misleading `:allocation_limit`.
+
+Fixed caps, not configurable, because they exist to keep native recursion
+bounded rather than to ration resources:
+
+| Cap | Value | Error |
+|---|---|---|
+| Data nesting | 64 levels | `:nesting_limit` |
+| Source nesting | 64 levels of brackets, prefix operators, or chained conditionals (long `a + b + c` and `a.b.c` chains are bounded too) | `:nesting_limit` |
+| Source length | 1 MiB | `:source_too_large` |
+| Array callbacks nested inside one another | 16 levels | `:stack_overflow` |
 
 ## TypeScript subset coverage
 
@@ -198,6 +245,31 @@ your workload and re-check on upgrade:
 | `Number.prototype` methods (`toFixed`, …) | unsupported → `type_error` |
 | `Date` | unsupported (deliberate — no clock in the sandbox) → `type_error` |
 | `await` inside a `for…of` loop body | not yet snapshot-serializable → `snapshot_error` |
+| `Promise.all([...])` over external calls | runs **serially**, not concurrently — correct results, no fan-out |
+| A closure's captured variable, when several closures capture the same name | **silently wrong** — see below |
+
+> #### Closures capture by name, once {: .warning}
+> A captured variable is injected into globals on first call and not replaced,
+> so two closures capturing the same name share the first one's value:
+>
+> ```js
+> function add(k) { return (x) => x + k; }
+> const f1 = add(1), f2 = add(1000);
+> [f1(0), f2(0)]   // => [1, 1] — should be [1, 1000]
+> ```
+>
+> This is the one known silent wrong answer, it predates the fork, and it is
+> the next fix queued. Until then, avoid building several closures over the
+> same variable name; passing values as arguments is unaffected.
+
+> #### Callbacks copy the enclosing scope {: .warning}
+> A closure captures the variables around it **by value, on every call**, so a
+> callback that runs while a large value is bound to a variable copies that
+> value once per element. Filtering 1,200 keys next to a 3 MB parsed object
+> takes ~7.5 s; the same filter with the object never bound to a variable takes
+> ~0.15 s, and a `for…of` loop takes ~0.29 s. When shaping large data, either
+> chain off the expression (`Object.keys(JSON.parse(raw).paths).filter(…)`) or
+> use `for…of` rather than callbacks.
 
 The design goal is **no silent wrong answers**: unsupported constructs raise a
 tagged `ExZapcode.Exception` rather than returning a plausible-but-wrong value.
